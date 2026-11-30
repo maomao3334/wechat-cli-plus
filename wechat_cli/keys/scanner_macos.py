@@ -1,5 +1,6 @@
 """macOS 密钥提取 — 内存扫描（≤ 4.1.8）+ LLDB PBKDF2 断点捕获（4.1.9+）"""
 
+import codecs
 import ctypes
 import ctypes.util
 import functools
@@ -12,6 +13,7 @@ import plistlib
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -315,10 +317,11 @@ def _scan_memory_raw_keys(pids, db_files, salt_to_dbs, key_map, remaining_salts)
                     total_scanned += len(chunk)
                     data_base = tail_base if tail else base + offset
                     data = tail + chunk
-                    scan_memory_for_keys(
-                        data, hex_re, db_files, salt_to_dbs,
-                        key_map, remaining_salts, data_base, pid_val, print,
-                    )
+                    if b"x'" in data or b"X'" in data:
+                        scan_memory_for_keys(
+                            data.lower(), hex_re, db_files, salt_to_dbs,
+                            key_map, remaining_salts, data_base, pid_val, print,
+                        )
                     tail = data[-_CHUNK_OVERLAP:]
                     tail_base = data_base + max(0, len(data) - len(tail))
                 else:
@@ -421,12 +424,22 @@ def _parse_lldb_capture(output):
     return passphrase_hex, prf_name, rounds
 
 
-def _cleanup_lldb_orphans():
-    for cmd in (["pkill", "-9", "-x", "lldb"], ["pkill", "-9", "-f", "LLDB.framework.*debugserver"]):
+def _terminate_process_group(proc, pgid):
+    """仅终止本次启动的 LLDB 进程组，避免误杀系统内其他用户的调试器会话。"""
+    for sig, wait_timeout in ((signal.SIGTERM, 2), (signal.SIGKILL, 2)):
+        if proc.poll() is not None:
+            break
         try:
-            subprocess.run(cmd, capture_output=True, timeout=3)
-        except Exception:
-            pass
+            os.killpg(pgid, sig)
+        except OSError:
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _capture_passphrase_lldb(pid, timeout=_DEFAULT_LLDB_TIMEOUT):
@@ -442,7 +455,7 @@ def _capture_passphrase_lldb(pid, timeout=_DEFAULT_LLDB_TIMEOUT):
         script = (
             "settings set target.preload-symbols false\n"
             f"process attach -p {pid}\n"
-            "breakpoint set -n CCKeyDerivationPBKDF -c '$x2 == 32 && $w6 > 2'\n"
+            "breakpoint set --skip-prologue false -n CCKeyDerivationPBKDF -c '$x2 == 32 && $w6 > 2'\n"
             "breakpoint command add 1\n"
             "register read x5 w6\n"
             "memory read --size 1 --count 32 --format x $x1\n"
@@ -454,7 +467,7 @@ def _capture_passphrase_lldb(pid, timeout=_DEFAULT_LLDB_TIMEOUT):
         script = (
             "settings set target.preload-symbols false\n"
             f"process attach -p {pid}\n"
-            "breakpoint set -n CCKeyDerivationPBKDF -c '$rdx == 32 && *(unsigned int *)($rsp + 8) > 2'\n"
+            "breakpoint set --skip-prologue false -n CCKeyDerivationPBKDF -c '$rdx == 32 && *(unsigned int *)($rsp + 8) > 2'\n"
             "breakpoint command add 1\n"
             "register read r9\n"
             "memory read --size 4 --count 1 --format u $rsp+8\n"
@@ -474,31 +487,49 @@ def _capture_passphrase_lldb(pid, timeout=_DEFAULT_LLDB_TIMEOUT):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        bufsize=0,
+        text=False,
+        start_new_session=True,
         env=env,
     )
+    pgid = proc.pid
+    stdout_fd = proc.stdout.fileno()
+    os.set_blocking(stdout_fd, False)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     buf = ""
     captured = None
     attach_err = None
+    eof = False
     deadline = time.time() + timeout
 
     try:
-        proc.stdin.write(script)
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(script.encode("utf-8"))
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
 
-        while time.time() < deadline:
-            r, _, _ = select.select([proc.stdout], [], [], 1.0)
+        while time.time() < deadline and not eof:
+            wait_sec = min(1.0, max(0.05, deadline - time.time()))
+            r, _, _ = select.select([stdout_fd], [], [], wait_sec)
             if r:
-                line = proc.stdout.readline()
-                if not line:
-                    if proc.poll() is not None:
+                while True:
+                    try:
+                        chunk = os.read(stdout_fd, 4096)
+                    except BlockingIOError:
                         break
-                    continue
-                buf += line
-                if "error: attach failed" in line:
-                    attach_err = line.strip()
+                    if not chunk:
+                        eof = True
+                        buf += decoder.decode(b"", final=True)
+                        break
+                    buf += decoder.decode(chunk, final=False)
+
+                err_idx = buf.find("error: attach failed")
+                if err_idx >= 0 and ("\n" in buf[err_idx:] or eof):
+                    attach_err = buf[err_idx:].splitlines()[0].strip()
                     break
+
                 captured = _parse_lldb_capture(buf)
                 if captured:
                     break
@@ -508,26 +539,20 @@ def _capture_passphrase_lldb(pid, timeout=_DEFAULT_LLDB_TIMEOUT):
         # 优雅通知 lldb detach 并退出，避免微信停留在 SIGSTOP 状态
         try:
             if proc.poll() is None and proc.stdin:
-                if not captured:
-                    proc.stdin.write("process interrupt\ndetach\nquit\n")
-                else:
-                    proc.stdin.write("quit\n")
+                cmd = b"quit\n" if captured else b"process interrupt\ndetach\nquit\n"
+                proc.stdin.write(cmd)
                 proc.stdin.flush()
                 proc.stdin.close()
         except Exception:
             pass
         try:
             proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc, pgid)
+        try:
+            proc.stdout.close()
         except Exception:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            _cleanup_lldb_orphans()
+            pass
 
     if attach_err:
         if "Not allowed" in attach_err or "permission" in attach_err.lower():
