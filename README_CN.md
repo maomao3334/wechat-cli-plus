@@ -325,9 +325,9 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 ## 💻 系统要求
 
 - **macOS** ≥ 26.3.1
-- **微信 Mac 版** ≤ 4.1.8.100
+- **微信 Mac 版** ≤ 4.1.8.100（传统内存扫描），或 **4.1.9+ ~ 4.2.1**（需 `lldb`：`xcode-select --install`，4.1.13 实测提取通过、4.2.1 解密可用）
 
-> macOS 老版本或更新的微信版本可能不兼容。
+> macOS 老版本或微信升级后如出现表结构/加密方式变更，可能需要重新 `init --force` 或适配。
 
 ---
 
@@ -335,8 +335,8 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 
 | 平台 | 状态 | 说明 |
 |------|------|------|
-| macOS (Apple Silicon) | ✅ 支持 | 内置 arm64 二进制 |
-| macOS (Intel) | ✅ 支持 | 需要 x86_64 二进制 |
+| macOS (Apple Silicon) | ✅ 支持 | 内存扫描 + LLDB PBKDF2 捕获（已测 4.1.13 提取 / 4.2.1 解密） |
+| macOS (Intel) | ✅ 支持 | 通过 ctypes 内存扫描 + LLDB PBKDF2 捕获（理论支持，未实测） |
 | Windows | ✅ 支持 | 读取 Weixin.exe 进程内存 |
 | Linux | ✅ 支持 | 读取 /proc/pid/mem，需要 root |
 
