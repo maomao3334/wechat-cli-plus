@@ -22,18 +22,18 @@
 
 ### 🆕 相比原版的改进
 
-- ✅ **支持微信 4.1.13+** - 使用 Config.Cipher 运行时扫描技术
-- ⚡ **提取速度更快** - 8-10 秒完成所有密钥提取（原版需数分钟）
-- 🎯 **准确率更高** - 基于 [wcdb-key-tool](https://github.com/ppwwyyxx/wechat-dump) 的成熟实现
-- 🔒 **保持兼容** - 同时支持新旧版本微信
+- ✅ **支持微信 4.1.13+ / macOS 4.2.1** - Windows 使用 Config.Cipher 运行时扫描，macOS 4.1.9+ 使用 LLDB 断点捕获 + PBKDF2 派生
+- ⚡ **提取速度更快** - Windows 8-10 秒完成所有密钥提取；macOS 首次捕获后缓存 passphrase，后续直接派生
+- 🎯 **准确率更高** - 参考 [wcdb-key-tool](https://github.com/TANGandXUE/wcdb-key-tool) 与 [wechat-dump](https://github.com/ppwwyyxx/wechat-dump) 的实现
+- 🔒 **保持兼容** - 同时支持新旧版本微信（macOS 兼容 arm64 / x86_64）
 
 ### 📦 版本支持
 
 | 微信版本 | 提取方法 | 支持状态 |
 |---------|---------|---------|
-| 3.9.x 及更早 | 传统内存扫描 | ✅ 支持 |
-| 4.0.x - 4.1.x | Config.Cipher 扫描 | ✅ 支持 |
-| 4.1.13+ | Config.Cipher 扫描 | ✅ 已测试 |
+| 3.9.x 及更早 / macOS ≤ 4.1.8 | 传统内存扫描 | ✅ 支持 |
+| Windows 4.1.x - 4.1.13+ | Config.Cipher 运行时扫描 | ✅ 已测试 |
+| macOS 4.1.9+ - 4.2.1 | LLDB 断点 (`CCKeyDerivationPBKDF`) + PBKDF2 | ✅ 4.1.13 实测提取，4.2.1 解密可用 |
 
 ---
 
@@ -101,7 +101,10 @@ sudo wechat-cli init
 
 #### macOS 注意事项
 
-详见原版文档中的"macOS: Grant Full Disk Access to Terminal"和"macOS: task_for_pid failed Error"部分。
+- 确保已为终端开启**完全磁盘访问权限**，并使用 `sudo wechat-cli init`（遇 `task_for_pid` 失败会自动重签微信并提示重启）。
+- **微信 4.1.9+（含 4.1.13 / 4.2.1）**：需要系统已安装 Xcode Command Line Tools（提供 `lldb`，可执行 `xcode-select --install`）。
+- 首次提取在 `lldb` 附加后，需要在微信内触发一次登录（**设置 → 退出登录 → 重新登录**，或在未登录界面直接登录）以捕获 32 字节主 passphrase；之后 passphrase 会缓存在 `~/.wechat-cli/wechat-passphrase.json`，无需重复重登。
+- 详细权限说明也可参考 [README_CN.md](README_CN.md) 中的"完全磁盘访问权限"与"`task_for_pid failed`"部分。
 
 ### 第 2 步 — 使用
 
@@ -164,9 +167,10 @@ WeChat CLI Plus 是为 AI agent 工具调用设计的，所有命令默认输出
 
 微信将聊天数据存储在本地的 SQLCipher 加密 SQLite 数据库中。WeChat CLI Plus：
 
-1. **提取密钥** — 扫描微信进程内存提取加密密钥（`init`）
+1. **提取密钥** — 提取微信数据库加密密钥（`init`）
    - **Windows 4.1+**: 使用 Config.Cipher 运行时扫描 + XOR 解码
-   - **旧版本**: 回退到传统十六进制模式匹配
+   - **macOS 4.1.9+**: 通过 `lldb` 在系统 `CCKeyDerivationPBKDF` 处捕获主 passphrase（过滤 `rounds > 2`），再本地 `PBKDF2-HMAC-SHA512` 派生各库密钥并用 `HMAC-SHA512` 校验
+   - **旧版本（含 macOS ≤ 4.1.8）**: 传统内存十六进制模式匹配
 2. **实时解密** — 透明的页级 AES-256-CBC 解密，带缓存
 3. **本地查询** — 所有数据留在本机，无网络访问
 
@@ -186,7 +190,7 @@ WeChat CLI Plus 是为 AI agent 工具调用设计的，所有命令默认输出
 | 平台 | 状态 | 备注 |
 |------|------|------|
 | Windows | ✅ 已测试 | 微信 4.1.13.12 @ Windows 11 |
-| macOS | ✅ 应支持 | 未在最新版测试 |
+| macOS | ✅ 已测试 | 微信 4.1.13 实测提取密钥（arm64），4.2.1 解密查询可用；4.1.9+ 需 `lldb` |
 | Linux | ✅ 应支持 | 需要 root 权限 |
 
 ---
